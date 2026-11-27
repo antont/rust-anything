@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- `analyze` no longer flags `new Date(...)` of a number it can see is one (`Date.UTC(..)`,
+  `Date.now()`, `d.getTime()`, `d.valueOf()`, `+s`, `-n`, or arithmetic on them) as `Date parsing`,
+  nor `path.normalize("NFS/..")` as `Intl`; `s.normalize(undefined)` now counts as `Intl` like
+  `s.normalize()` (follow-up to #711, by @antont).
 - `map` shows the last gate outcome for every port in its Markdown report and marks
   results from an earlier port version (#1893 by @jakezwang).
 - `spec check` and the MCP `spec_check` tool report the path when `spec/SPEC.md`
