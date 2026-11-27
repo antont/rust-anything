@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- `analyze` no longer flags `new Date(...)` of a number it can see is one (`Date.UTC(..)`,
+  `Date.now()`, `d.getTime()`, `d.valueOf()`, `+s`, `-n`, or arithmetic on them) as `Date parsing`,
+  nor `path.normalize("NFS/..")` as `Intl`; `s.normalize(undefined)` now counts as `Intl` like
+  `s.normalize()` (follow-up to #711, by @antont).
 - `diff`, `fuzz` and `gate` no longer tell a TypeScript/JavaScript or Python port where the recorded answers or the result file are, and refuse a result their own driver did not write. Before this, a port written to cheat could read the answers, or write its own passing result, and pass `gate` without computing anything. The other languages still hand the port's process a file with the answers, and `canary` catches a port that returns them.
 - **Breaking for MCP clients:** the MCP server refuses `force` (`enable`, `bridge`) and the `accept_*` arguments of `gate` with the code `owner_decision_required`, because they go past a check and that is the user's decision. Start it as `rust-anything mcp --allow-loosening` to allow them. The command line is unchanged.
 - `gate` has a new check, `canary`. After `behavior` passes, it replays up to 8 recorded calls per function (200 in total) with a changed expected answer. A port that matches a changed answer returns what the replay expects instead of computing it, and the gate fails. Before this, a port written to read the recorded answers could pass the whole gate without computing anything in Go, C, Java, Ruby, PHP, C#, Swift and PowerShell. Functions that return only lists, objects or errors are not covered, and a port that reads `cases.jsonl` in the crate folder is not stopped.
