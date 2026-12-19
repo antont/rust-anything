@@ -1225,6 +1225,9 @@ impl Server {
         cmd.stdin(Stdio::null())
             .stdout(std::fs::File::create(dir.join("stdout"))?)
             .stderr(std::fs::File::create(dir.join("stderr"))?);
+        if launch.shadow {
+            cmd.env(app::SHADOW_ENV, "1");
+        }
         let mut child = cmd
             .spawn()
             .with_context(|| format!("starting `{}`", command.join(" ")))?;
@@ -1303,10 +1306,16 @@ impl Server {
         }
     }
 
-    fn fallbacks(&self) -> Option<usize> {
+    pub(crate) fn fallbacks(&self) -> Option<usize> {
+        self.fallback_lines().map(|lines| lines.len())
+    }
+
+    /// The lines of the build's `RUST_ANYTHING_FALLBACK_LOG`, one per request it handed to the
+    /// original; `None` when the build never created it.
+    pub(crate) fn fallback_lines(&self) -> Option<Vec<String>> {
         std::fs::read_to_string(&self.log)
             .ok()
-            .map(|t| t.lines().count())
+            .map(|t| t.lines().map(str::to_string).collect())
     }
 
     fn stop(&mut self) {
@@ -1535,6 +1544,8 @@ pub(crate) struct Launch<'a> {
     pub(crate) ready_request: Option<&'a str>,
     /// Start it in a [`crate::process::Sandbox`] with loopback open (`app record --sandbox`).
     pub(crate) sandbox: bool,
+    /// A build run by `app shadow`: it gets `RUST_ANYTHING_SHADOW`.
+    pub(crate) shadow: bool,
 }
 
 /// Starts a server on an auto-picked ephemeral port, retrying if another process claims the port
@@ -2488,6 +2499,7 @@ pub(crate) fn record(
         ready: ready_timeout(&http),
         ready_request: http.ready_request.as_deref(),
         sandbox: opts.sandbox,
+        shadow: false,
     };
     let one = run_all(&config.run, &launch, repo, fixed, &reqs, timeout)?;
     let two = run_all(&config.run, &launch, repo, fixed, &reqs, timeout)?;
@@ -3026,7 +3038,7 @@ pub(crate) fn unrecorded_examples(repo: &Path, repo_arg: &Path) -> Result<Vec<St
     )
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct ShadowHeaders {
     /// Present on both runs, with a varying value.
     pub noisy: BTreeSet<String>,
@@ -3189,6 +3201,7 @@ pub(crate) fn replay(
         ready: ready_timeout(&http),
         ready_request: http.ready_request.as_deref(),
         sandbox: false,
+        shadow: false,
     };
     let answers = run_all(command, &launch, repo, fixed_port, &reqs, timeout)?;
     let repo_forms = app::repo_forms(repo);
@@ -4993,6 +5006,7 @@ binary = true
             ready: Duration::from_secs(1),
             ready_request: None,
             sandbox: false,
+            shadow: false,
         };
         let repo = std::env::temp_dir();
 
@@ -5035,6 +5049,7 @@ binary = true
             ready: Duration::from_secs(1),
             ready_request: None,
             sandbox: false,
+            shadow: false,
         };
         let command = [
             "sh".to_string(),

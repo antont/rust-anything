@@ -1,16 +1,20 @@
 //! A shadow proxy always returns the original answer. It compares selected requests
-//! with the build and logs differences as shapes. Use disposable state for both sides.
+//! with the build and logs differences as shapes. Use disposable state for both sides. A request
+//! the build hands to the original (a line in its `RUST_ANYTHING_FALLBACK_LOG`) is a fallback:
+//! counted, not compared.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::net::{SocketAddr, TcpListener, ToSocketAddrs};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
 
 use crate::app::{self, Config, Failure, Normalizers, Problem};
 use crate::effects::EffectsConfig;
+use crate::front_door_http::Route;
 use crate::http::{self, Launch, Req, Resp, Server};
 use crate::mismatch::{At, Group, redact_path, text_at};
 
@@ -24,6 +28,8 @@ pub enum Event<'a> {
     Listening(SocketAddr),
     /// The build answered a request differently.
     Mismatch(&'a Failure),
+    /// The build handed the request to the original instead of answering it.
+    Fallback(&'a Req),
 }
 
 pub struct ShadowOptions<'a> {
@@ -40,6 +46,18 @@ pub struct ShadowOptions<'a> {
     pub timeout_secs: Option<u64>,
     /// Append each mismatching request to `shadow/inputs.jsonl`.
     pub keep: bool,
+    /// Routes the build must answer itself (`GET /users/{id}`): one that a request fell back on,
+    /// or that no request reached the build on, fails the run.
+    pub ported: &'a [String],
+    /// Fallbacks a ported route may make by design, as `ROUTE=REASON` (`GET /me=Identity`), or
+    /// `*=REASON` for every ported route.
+    pub allow_fallback: &'a [String],
+    /// Headers not compared at all, such as a request id that differs on every answer.
+    pub ignore_headers: &'a [String],
+    /// Name a mismatch by its path instead of a hash of it.
+    pub show_paths: bool,
+    /// Stop when no request came for this many seconds after the first one.
+    pub idle_secs: Option<u64>,
     pub progress: Option<&'a dyn Fn(Event)>,
 }
 
@@ -50,12 +68,24 @@ pub struct ShadowOutcome {
     pub eligible: usize,
     /// Eligible requests selected, including failures before either side answered.
     pub selected: usize,
-    /// Pairs of responses actually compared.
+    /// Pairs of responses actually compared: selected requests the build answered itself.
     pub compared: usize,
     pub matched: usize,
     pub original_errors: usize,
     pub build_errors: usize,
-    /// One per mismatching request, as shapes: the path is hashed and no value is kept.
+    /// Selected requests the build handed to the original, from its
+    /// `RUST_ANYTHING_FALLBACK_LOG`; `None` for a build that does not count its fallbacks.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fallbacks: Option<usize>,
+    /// Fallbacks by the reason the build wrote after `METHOD path`: its next word, `unnamed` for
+    /// none.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub reasons: BTreeMap<String, usize>,
+    /// Each `--ported` route: how often the build answered it and fell back on it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub ported: Vec<Ported>,
+    /// One per mismatching request, as shapes: the path is hashed (unless `show_paths`) and no
+    /// value is kept.
     pub mismatches: Vec<Failure>,
     /// The distinct differences among the mismatches, most requests first.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -64,6 +94,34 @@ pub struct ShadowOutcome {
     /// The kept requests (`--keep`), in `app record --inputs` format.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub inputs: Option<PathBuf>,
+}
+
+/// A route the build must answer itself, and what the shadowed requests did on it.
+#[derive(Debug, Serialize)]
+pub struct Ported {
+    pub route: String,
+    /// Requests on the route the build answered itself, matching or not.
+    pub answered: usize,
+    /// Fallbacks on the route, by reason.
+    pub fallbacks: BTreeMap<String, usize>,
+    /// Why the route fails the run: never answered, or fallbacks no `--allow-fallback` names.
+    pub problems: Vec<String>,
+}
+
+impl ShadowOutcome {
+    /// Whether any `--ported` route failed.
+    pub fn ported_failed(&self) -> bool {
+        self.ported.iter().any(|p| !p.problems.is_empty())
+    }
+}
+
+/// The reason on a fallback line, `METHOD path [reason [anything else]]`: one word, so a request
+/// id or a message after it does not split one reason into many.
+fn reason(line: &str) -> String {
+    line.split_whitespace()
+        .nth(2)
+        .unwrap_or("unnamed")
+        .to_string()
 }
 
 /// FNV-1a, 64 bits, as hex.
@@ -226,6 +284,43 @@ pub fn shadow_slice(
             dir.display()
         );
     };
+    let ported: Vec<Route> = opts
+        .ported
+        .iter()
+        .map(|r| Route::parse(r))
+        .collect::<Result<_>>()
+        .context("--ported")?;
+    // `None` for `*`: the reason is allowed on every ported route.
+    let allowed: Vec<(Option<Route>, String)> = opts
+        .allow_fallback
+        .iter()
+        .map(|a| -> Result<(Option<Route>, String)> {
+            let (route, reason) = a.rsplit_once('=').with_context(|| {
+                format!(
+                    "--allow-fallback `{a}`: give ROUTE=REASON or *=REASON, e.g. `GET /me=Identity`"
+                )
+            })?;
+            let reason = reason.trim();
+            ensure!(
+                !reason.is_empty() && !reason.contains(char::is_whitespace),
+                "--allow-fallback `{a}`: the reason is one word, as the fallback log's"
+            );
+            let route = match route.trim() {
+                "*" => None,
+                route => Some(Route::parse(route)?),
+            };
+            Ok((route, reason.to_string()))
+        })
+        .collect::<Result<_>>()?;
+    let ignored: BTreeSet<String> = opts
+        .ignore_headers
+        .iter()
+        .map(|h| h.trim().to_ascii_lowercase())
+        .collect();
+    ensure!(
+        opts.idle_secs != Some(0),
+        "--idle must be at least 1 second"
+    );
     let command = app::shell_split(opts.build)?;
     ensure!(!command.is_empty(), "the build command is empty");
     let norm = Normalizers::new(&config)?;
@@ -237,7 +332,6 @@ pub fn shadow_slice(
     );
     let timeout = Duration::from_secs(timeout_secs);
     let headers = http::shadow_headers(&repo);
-    let none = http::ShadowHeaders::default();
     let ready = http::ready_timeout(&http_config);
 
     let listener = TcpListener::bind(("127.0.0.1", opts.listen.unwrap_or(0)))
@@ -253,6 +347,7 @@ pub fn shadow_slice(
                 ready,
                 ready_request: http_config.ready_request.as_deref(),
                 sandbox: false,
+                shadow: false,
             };
             let server = match http_config.port {
                 Some(port) => Server::start(&config.run, &launch, &repo, port),
@@ -276,6 +371,7 @@ pub fn shadow_slice(
         ready,
         ready_request: http_config.ready_request.as_deref(),
         sandbox: false,
+        shadow: true,
     };
     let build = http::start_ephemeral(&command, &launch, &repo, http::free_port)
         .context("starting the build")?;
@@ -291,6 +387,17 @@ pub fn shadow_slice(
         original_errors: 0,
         build_errors: 0,
         matched: 0,
+        fallbacks: None,
+        reasons: BTreeMap::new(),
+        ported: ported
+            .iter()
+            .map(|r| Ported {
+                route: r.key(),
+                answered: 0,
+                fallbacks: BTreeMap::new(),
+                problems: Vec::new(),
+            })
+            .collect(),
         mismatches: Vec::new(),
         groups: Vec::new(),
         log: shadow_dir.join(MISMATCHES_FILE),
@@ -299,10 +406,24 @@ pub fn shadow_slice(
     if let Some(progress) = opts.progress {
         progress(Event::Listening(listener.local_addr()?));
     }
-    for client in listener.incoming() {
-        let Ok(mut client) = client else {
-            continue;
+    if opts.idle_secs.is_some() {
+        listener.set_nonblocking(true)?;
+    }
+    let mut last: Option<Instant> = None;
+    loop {
+        let mut client = match listener.accept() {
+            Ok((client, _)) => client,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                let idle = Duration::from_secs(opts.idle_secs.unwrap_or(0));
+                if last.is_some_and(|t| t.elapsed() >= idle) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+                continue;
+            }
+            Err(_) => continue,
         };
+        client.set_nonblocking(false)?;
         client.set_read_timeout(Some(timeout))?;
         client.set_write_timeout(Some(timeout))?;
         let http::IncomingRequest { req, .. } = match http::read_request(&mut client) {
@@ -313,6 +434,7 @@ pub fn shadow_slice(
             }
         };
         outcome.requests += 1;
+        last = Some(Instant::now());
         let selected = if eligible(&req, prefix, sampling) {
             outcome.eligible += 1;
             outcome.eligible.is_multiple_of(every)
@@ -326,7 +448,7 @@ pub fn shadow_slice(
                     b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                 );
                 outcome.original_errors += 1;
-                let failure = mismatch(&req, vec![unsent()]);
+                let failure = mismatch(&req, vec![unsent()], opts.show_paths);
                 record(&outcome, &failure, &req)?;
                 if let Some(progress) = opts.progress {
                     progress(Event::Mismatch(&failure));
@@ -339,24 +461,58 @@ pub fn shadow_slice(
             Ok((answer, raw)) => {
                 let _ = client.write_all(&raw);
                 drop(client);
-                let problems = match http::exchange(build.addr, &req, timeout) {
+                let before = build.fallbacks().unwrap_or(0);
+                let built = http::exchange(build.addr, &req, timeout);
+                let lines = build.fallback_lines();
+                build.drain_effects(&repo);
+                // A build that creates its log counts its fallbacks, even when it makes none.
+                if lines.is_some() {
+                    outcome.fallbacks.get_or_insert(0);
+                }
+                let route = ported
+                    .iter()
+                    .position(|r| r.matches(&req.method, &req.path));
+                let new: Vec<String> = lines.unwrap_or_default().into_iter().skip(before).collect();
+                // A handover is not the port's answer: whatever came back is not compared.
+                if let Some(line) = new.last() {
+                    let why = reason(line);
+                    *outcome.fallbacks.get_or_insert(0) += 1;
+                    *outcome.reasons.entry(why.clone()).or_default() += 1;
+                    if let Some(i) = route {
+                        *outcome.ported[i].fallbacks.entry(why).or_default() += 1;
+                    }
+                    if let Some(progress) = opts.progress {
+                        progress(Event::Fallback(&req));
+                    }
+                    if opts.requests.is_some_and(|n| outcome.requests >= n) {
+                        break;
+                    }
+                    continue;
+                }
+                if let Some(i) = route {
+                    outcome.ported[i].answered += 1;
+                }
+                let problems = match built {
                     Ok((built, _)) => {
                         outcome.compared += 1;
-                        let route = headers
+                        let mut rules = headers
                             .get(&req.method)
-                            .and_then(|paths| paths.get(&req.path));
-                        compare(&norm, route.unwrap_or(&none), &answer, &built)
+                            .and_then(|paths| paths.get(&req.path))
+                            .cloned()
+                            .unwrap_or_default();
+                        // `--ignore-header`: skipped as a header either side may leave out.
+                        rules.optional.extend(ignored.iter().cloned());
+                        compare(&norm, &rules, &answer, &built)
                     }
                     Err(_) => {
                         outcome.build_errors += 1;
                         vec![shape("response", At::new("no response"))]
                     }
                 };
-                build.drain_effects(&repo);
                 if problems.is_empty() {
                     outcome.matched += 1;
                 } else {
-                    let failure = mismatch(&req, problems);
+                    let failure = mismatch(&req, problems, opts.show_paths);
                     record(&outcome, &failure, &req)?;
                     if let Some(progress) = opts.progress {
                         progress(Event::Mismatch(&failure));
@@ -371,6 +527,19 @@ pub fn shadow_slice(
     }
     drop(build);
     drop(scratch);
+    for (p, route) in outcome.ported.iter_mut().zip(&ported) {
+        if p.answered == 0 {
+            p.problems.push("never answered by the build".to_string());
+        }
+        for (why, n) in &p.fallbacks {
+            let by_design = allowed.iter().any(|(r, allowed)| {
+                allowed == why && r.as_ref().is_none_or(|r| r.key() == route.key())
+            });
+            if !by_design {
+                p.problems.push(format!("fell back {n}× ({why})"));
+            }
+        }
+    }
     outcome.groups = crate::mismatch::replay_groups(&outcome.mismatches);
     Ok(outcome)
 }
@@ -393,8 +562,12 @@ fn unsent() -> Problem {
     problem
 }
 
-fn mismatch(req: &Req, problems: Vec<Problem>) -> Failure {
-    let path = hash(&req.path);
+fn mismatch(req: &Req, problems: Vec<Problem>, show_paths: bool) -> Failure {
+    let path = if show_paths {
+        req.path.clone()
+    } else {
+        hash(&req.path)
+    };
     Failure {
         case: format!("{} {path}", req.method),
         args: vec![req.method.clone(), path],
@@ -557,7 +730,7 @@ mod tests {
             body_base64: None,
             body_file: None,
         };
-        let groups = crate::mismatch::replay_groups(&[mismatch(&req, problems)]);
+        let groups = crate::mismatch::replay_groups(&[mismatch(&req, problems, false)]);
         assert_eq!(groups.len(), 1);
         assert_eq!(groups[0].path.as_deref(), Some(expected_path.as_str()));
         assert!(!format!("{groups:?}").contains("alice"), "{groups:?}");
@@ -594,6 +767,25 @@ mod tests {
             fields(&compare(&norm, &rules, &one, &other)),
             ["header x-extra"]
         );
+    }
+
+    #[test]
+    fn an_ignored_header_is_not_compared_even_when_missing() {
+        // `--ignore-header` adds the header to the request's optional set.
+        let norm = Normalizers::new(&config(&[])).unwrap();
+        let none = http::ShadowHeaders::default();
+        let ignored = http::ShadowHeaders {
+            optional: ["x-request-id".to_string()].into(),
+            ..Default::default()
+        };
+        let a = resp(200, &[("x-request-id", "a1")], "");
+        let b = resp(200, &[("x-request-id", "b2")], "");
+        assert_eq!(
+            fields(&compare(&norm, &none, &a, &b)),
+            ["header x-request-id"]
+        );
+        assert!(compare(&norm, &ignored, &a, &b).is_empty());
+        assert!(compare(&norm, &ignored, &a, &resp(200, &[], "")).is_empty());
     }
 
     #[test]
@@ -647,12 +839,15 @@ mod tests {
             original_errors: 0,
             build_errors: 0,
             matched: 0,
+            fallbacks: None,
+            reasons: BTreeMap::new(),
+            ported: Vec::new(),
             mismatches: Vec::new(),
             groups: Vec::new(),
             log: dir.join("log.jsonl"),
             inputs: Some(inputs.clone()),
         };
-        record(&outcome, &mismatch(&req, Vec::new()), &req).unwrap();
+        record(&outcome, &mismatch(&req, Vec::new(), false), &req).unwrap();
         let written = std::fs::read_to_string(&inputs).unwrap();
         for secret in ["hunter2", "sid=abc", "k-123", "example.test"] {
             assert!(!written.contains(secret), "{secret} in {written}");
@@ -693,6 +888,11 @@ mod tests {
             requests: Some(1),
             timeout_secs: Some(1),
             keep: false,
+            ported: &[],
+            allow_fallback: &[],
+            ignore_headers: &[],
+            show_paths: false,
+            idle_secs: None,
             progress: None,
         })
         .err()
@@ -708,6 +908,19 @@ mod tests {
     }
 
     #[test]
+    fn a_fallback_line_names_its_reason_after_method_and_path() {
+        assert_eq!(reason("GET /me Identity"), "Identity");
+        assert_eq!(reason("POST /x Temporary:task-12"), "Temporary:task-12");
+        assert_eq!(reason("GET /plain"), "unnamed");
+        assert_eq!(reason("GET /plain "), "unnamed");
+        assert_eq!(
+            reason("GET /me Identity req-7f3a user was signed out"),
+            "Identity"
+        );
+        assert_eq!(reason("GET /me  Identity"), "Identity");
+    }
+
+    #[test]
     fn a_mismatch_names_the_request_by_method_and_path_hash() {
         let req = Req {
             method: "GET".to_string(),
@@ -717,11 +930,12 @@ mod tests {
             body_base64: None,
             body_file: None,
         };
-        let failure = mismatch(&req, Vec::new());
+        let failure = mismatch(&req, Vec::new(), false);
         assert_eq!(failure.case, format!("GET {}", hash("/users/alice")));
         assert_eq!(failure.case.len(), "GET ".len() + 16);
         assert!(!format!("{failure:?}").contains("alice"));
         assert_ne!(hash("/users/alice"), hash("/users/bob"));
+        assert_eq!(mismatch(&req, Vec::new(), true).case, "GET /users/alice");
     }
 
     #[test]
@@ -737,6 +951,11 @@ mod tests {
             requests: Some(1),
             timeout_secs: Some(1),
             keep: false,
+            ported: &[],
+            allow_fallback: &[],
+            ignore_headers: &[],
+            show_paths: false,
+            idle_secs: None,
             progress: None,
         })
         .err()

@@ -1443,6 +1443,26 @@ enum AppCmd {
         /// Stop after this many requests (for tests and CI); runs until Ctrl-C otherwise.
         #[arg(long, value_name = "N")]
         requests: Option<usize>,
+        /// Stop once no request has come for this many seconds, counted from the first one: for a
+        /// test suite as the client.
+        #[arg(long, value_name = "SECS")]
+        idle: Option<u64>,
+        /// A route the build must answer itself (`GET /users/{id}`, as `app wire --route` takes
+        /// it); repeatable. The run fails if a request fell back on it, or none reached the build
+        /// on it. A fallback names its reason after `METHOD path` in `RUST_ANYTHING_FALLBACK_LOG`.
+        #[arg(long, value_name = "ROUTE")]
+        ported: Vec<String>,
+        /// A fallback a `--ported` route makes by design, as `ROUTE=REASON` (`GET /me=Identity`),
+        /// or `*=REASON` for every ported route; repeatable. The reason is the one word after
+        /// `METHOD path` on the fallback's log line.
+        #[arg(long, value_name = "ROUTE=REASON")]
+        allow_fallback: Vec<String>,
+        /// A response header not to compare (`x-request-id`); repeatable.
+        #[arg(long, value_name = "NAME")]
+        ignore_header: Vec<String>,
+        /// Name each mismatch by its path, not a hash of it, in the terminal and the log.
+        #[arg(long)]
+        show_paths: bool,
         /// Seconds to wait for each answer (default: the one saved by `app record`, 30 seconds
         /// unless it was changed).
         #[arg(long)]
@@ -4280,6 +4300,11 @@ fn run_app(command: AppCmd) -> Result<ExitCode> {
             path_prefix,
             sample_every,
             requests,
+            idle,
+            ported,
+            allow_fallback,
+            ignore_header,
+            show_paths,
             timeout,
             keep,
             json,
@@ -4312,6 +4337,11 @@ fn run_app(command: AppCmd) -> Result<ExitCode> {
                     requests,
                     timeout_secs: timeout,
                     keep,
+                    ported: &ported,
+                    allow_fallback: &allow_fallback,
+                    ignore_headers: &ignore_header,
+                    show_paths,
+                    idle_secs: idle,
                     progress: Some(&progress),
                 },
                 path_prefix.as_deref(),
@@ -4328,8 +4358,40 @@ fn run_app(command: AppCmd) -> Result<ExitCode> {
                     outcome.eligible,
                     outcome.requests
                 );
+                if let Some(fallbacks) = outcome.fallbacks {
+                    say!(
+                        "Fallback rate: {:.1}% ({}/{})",
+                        fallbacks as f64 * 100.0 / outcome.requests.max(1) as f64,
+                        fallbacks,
+                        outcome.requests
+                    );
+                }
                 if outcome.compared == 0 {
-                    say!("No response pairs compared. Check the path scope and sample interval.");
+                    if outcome.fallbacks.is_some_and(|f| f > 0) {
+                        say!(
+                            "No response pairs compared: the build handed every selected request to the original."
+                        );
+                    } else {
+                        say!(
+                            "No response pairs compared. Check the path scope and sample interval."
+                        );
+                    }
+                }
+                if !outcome.reasons.is_empty() {
+                    let reasons: Vec<String> = outcome
+                        .reasons
+                        .iter()
+                        .map(|(why, n)| format!("{why} {n}"))
+                        .collect();
+                    say!("Fallback reasons: {}", reasons.join(", "));
+                }
+                for p in &outcome.ported {
+                    let verdict = if p.problems.is_empty() {
+                        "ok".to_string()
+                    } else {
+                        p.problems.join("; ")
+                    };
+                    say!("  {}: answered {}, {verdict}", p.route, p.answered);
                 }
                 if outcome.original_errors + outcome.build_errors > 0 {
                     say!(
@@ -4350,7 +4412,7 @@ fn run_app(command: AppCmd) -> Result<ExitCode> {
                     say!("{}", shadow_kept_hint(&repo, inputs));
                 }
             }
-            if outcome.compared == 0 || !outcome.mismatches.is_empty() {
+            if outcome.compared == 0 || !outcome.mismatches.is_empty() || outcome.ported_failed() {
                 return Ok(ExitCode::FAILURE);
             }
         }
